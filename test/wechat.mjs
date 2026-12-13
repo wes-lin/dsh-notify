@@ -178,9 +178,10 @@ async function main() {
   if (!loose.includes('🤖 文件清单\n\n| 文件 |')) throw new Error('blank line before table lost')
   if (!loose.includes('| b.js | 修改 |\n\n以上。')) throw new Error('blank line after table lost')
 
-  // Test 2b5: oversized pushes truncate at a line boundary — never mid-row,
-  // which would leave a dangling partial table row and dissolve the table.
-  console.log('✓ Test 2b5: truncation cuts at a line boundary')
+  // Test 2b5: an oversized push is SPLIT across several messages — never
+  // truncated (the tail used to be lost behind a `…`) and never cut mid-row
+  // (a dangling partial table row dissolves the whole table on ClawBot).
+  console.log('✓ Test 2b5: oversized push splits at line boundaries, losing nothing')
   sent.length = 0
   const longRows = Array.from({ length: 40 }, (_, i) =>
     `| src/agent/components/VeryLongFileName${String(i).padStart(2, '0')}.vue | 这是一个足够长的改动说明，用来把消息撑过两千字符的限制 ${i} |`)
@@ -189,13 +190,34 @@ async function main() {
     title: 't',
     message: ['🤖 文件清单', '', '| 文件 | 改动 |', '|---|---|', ...longRows].join('\n'),
   })
-  const cut = sent[0].payload.msg.item_list[0].text_item.text
-  console.log('  - length:', cut.length, '| tail:', JSON.stringify(cut.slice(-60)))
-  if (!cut.endsWith('…')) throw new Error('truncation marker missing')
-  if (cut.length > 2100) throw new Error('push exceeded the size cap: ' + cut.length)
-  const lastLine = cut.slice(0, -1).split('\n').pop()
-  const sourceLines = ['【t】', '', '🤖 文件清单', '| 文件 | 改动 |', '|---|---|', ...longRows]
-  if (!sourceLines.includes(lastLine)) throw new Error('cut landed mid-line: ' + JSON.stringify(lastLine))
+  // Two known users → each gets the same number of parts.
+  const perUser = sent.length / 2
+  if (perUser < 2) throw new Error(`expected a multi-part push, got ${perUser} message(s)`)
+  console.log('  - parts per user:', perUser, '| total sendmessage calls:', sent.length)
+  for (const message of sent) {
+    const part = message.payload.msg.item_list[0].text_item.text
+    if (part.length > 2100) throw new Error('part exceeded the size cap: ' + part.length)
+    // A split must not lose content: no truncation marker, and every table row
+    // present in a part is a COMPLETE row.
+    if (part.includes('后续已截断')) throw new Error('guard fired on a 2-part message')
+    for (const line of part.split('\n')) {
+      if (!line.startsWith('|')) continue
+      if (!line.endsWith('|')) throw new Error('split cut a table row: ' + JSON.stringify(line))
+    }
+  }
+  // Every source row survives somewhere in the user's parts.
+  const delivered = sent
+    .filter((m) => m.payload.msg.to_user_id === 'user1@im.wechat')
+    .map((m) => m.payload.msg.item_list[0].text_item.text)
+  for (const row of longRows) {
+    if (!delivered.some((part) => part.includes(row))) {
+      throw new Error('row lost by splitting: ' + JSON.stringify(row))
+    }
+  }
+  // Continuation parts replay the table header so they still render as tables.
+  const second = delivered[1]
+  if (!second.includes('| 文件 | 改动 |')) throw new Error('continuation lost the table header')
+  if (!second.startsWith('（2/')) throw new Error('continuation is not numbered: ' + JSON.stringify(second.slice(0, 12)))
 
   // Test 2c: ret=-2 "prepare failed" evicts the dead context token and send throws.
   // Uses an isolated session file + adapter so later tests keep their users.

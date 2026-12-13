@@ -73,6 +73,21 @@ async function main() {
   if (!script.includes('SystemSounds')) throw new Error('sound line missing')
   await ctx2.fiber.dispose()
 
+  // Test 2b: a desktop toast cannot be split, so a long body is clamped to
+  // what one banner can show — but the head must survive verbatim.
+  console.log('✓ Test 2b: long body clamps to one toast')
+  const longWin = makeExec()
+  const ctx2b = makeCtx()
+  const longAdapter = new SystemNotificationAdapter(ctx2b, { enabled: true, sound: false },
+    { platform: 'win32', execFile: longWin.execFile })
+  const head = '这是一段很长正文的开头，必须原样保留在通知里。'
+  await longAdapter.send({ ...EVENT, message: head + '填充'.repeat(400) })
+  const longScript = longWin.calls.find((c) => c[0] === 'powershell.exe').at(-1)
+  if (!longScript.includes(head)) throw new Error('head of the body was lost')
+  if (longScript.includes('填充'.repeat(400))) throw new Error('a toast must not carry the whole body')
+  if (!longScript.includes('…')) throw new Error('clamped body should say it was trimmed')
+  await ctx2b.fiber.dispose()
+
   // Test 3: Windows — sound disabled → no SystemSounds; custom wav → SoundPlayer
   console.log('✓ Test 3: Windows sound config honored')
   const winSilent = makeExec()

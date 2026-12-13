@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { NotificationAdapter, extraMetadataEntries } from './base.js'
+import { splitMessage } from './split.js'
 import { NotifyEvent, WeChatNotifyConfig } from '../types.js'
 import { dshHome } from '../persist.js'
 
@@ -42,22 +43,15 @@ const LOGIN_TIMEOUT_MS = 5 * 60_000
 const MAX_QR_REFRESHES = 3
 /** Backoff between poll retries after a transport error. */
 const POLL_RETRY_BACKOFF_MS = 5_000
-/** WeChat text items are plain text; keep pushes comfortably small. */
+/**
+ * WeChat text items are plain text. A longer body is SPLIT across several
+ * pushes rather than truncated (see `split.ts`): losing the tail of an answer
+ * with no way to read the rest was the actual complaint.
+ */
 const MAX_TEXT_LENGTH = 2000
 
-/**
- * Truncate at a line boundary near the limit so a push never ends mid-row:
- * a hard slice through a markdown table row leaves a dangling partial row,
- * and a partial row at the tail dissolves the WHOLE table back into literal
- * pipe text on ClawBot. Falls back to a hard slice when no line break sits
- * reasonably close to the limit (a single giant line).
- */
-function truncateAtLine(text: string, max: number): string {
-  if (text.length <= max) return text
-  const newline = text.lastIndexOf('\n', max - 1)
-  const at = newline >= Math.floor(max * 0.6) ? newline : max - 1
-  return `${text.slice(0, at).trimEnd()}…`
-}
+/** How many follow-up pushes one notification may become before the tail is cut. */
+const MAX_TEXT_PARTS = 10
 
 /**
  * The ClawBot UI renders text items as markdown AND strips trailing spaces,
@@ -258,14 +252,19 @@ export class WeChatClawBotAdapter implements NotificationAdapter {
       throw new Error('没有可推送的微信用户：请先在微信里给 ClawBot 发一条消息，或在配置中填写 toUserIds')
     }
 
+    // `formatText` no longer truncates; the body is split per target below so
+    // every character reaches the reader instead of a trailing `…`.
     const text = this.formatText(event)
     const failures: string[] = []
     for (const userId of targets) {
       const contextToken = this.session.users[userId]?.contextToken
       if (!contextToken) continue
       try {
-        await this.sendMessage(userId, text, contextToken)
-        this.ctx.logger.info('[notify] WeChat notification sent to %s', userId)
+        const parts = this.splitText(text)
+        for (const part of parts) {
+          await this.sendMessage(userId, part, contextToken)
+        }
+        this.ctx.logger.info('[notify] WeChat notification sent to %s (%d part(s))', userId, parts.length)
       } catch (error) {
         failures.push(`${userId}: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -480,11 +479,14 @@ export class WeChatClawBotAdapter implements NotificationAdapter {
    */
   async pushText(text: string): Promise<void> {
     if (!this.enabled || this.state !== 'ready' || !this.session?.token) return
+    const parts = this.splitText(text)
     for (const userId of this.resolveTargets()) {
       const contextToken = this.session.users[userId]?.contextToken
       if (!contextToken) continue
       try {
-        await this.sendMessage(userId, text, contextToken)
+        for (const part of parts) {
+          await this.sendMessage(userId, part, contextToken)
+        }
       } catch (error) {
         this.ctx.logger.warn('[notify] WeChat pushText to %s failed:', userId, error)
       }
@@ -577,8 +579,24 @@ export class WeChatClawBotAdapter implements NotificationAdapter {
       }
     }
 
-    const text = lines.join('\n')
-    return truncateAtLine(text, MAX_TEXT_LENGTH)
+    // No truncation here — `splitText` slices the body into several pushes.
+    return lines.join('\n')
+  }
+
+  /**
+   * Split one formatted body into the pushes that carry it.
+   *
+   * Single-part messages are returned verbatim. Multi-part messages get a
+   * `（2/3）` header so the reader knows a continuation follows and the order is
+   * unambiguous in a chat timeline.
+   *
+   * @param text - the formatted notification body.
+   * @returns one or more message bodies, in order.
+   */
+  private splitText(text: string): string[] {
+    const parts = splitMessage(text, { max: MAX_TEXT_LENGTH, maxParts: MAX_TEXT_PARTS })
+    if (parts.length === 1) return parts
+    return parts.map((part, index) => `（${index + 1}/${parts.length}）\n${part}`)
   }
 
   // ── HTTP helpers ───────────────────────────────────────────────────────────

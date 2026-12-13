@@ -1266,28 +1266,21 @@ export class NotifyService extends Service {
       ? cwd.split('/').filter(Boolean).pop() || cwd
       : undefined
     
-    // Truncate while preserving paragraph breaks: collapse whitespace runs
-    // within a line but keep single newlines (3+ newlines fold into a blank
+    // Normalize whitespace while preserving paragraph breaks: collapse whitespace
+    // runs within a line but keep single newlines (3+ newlines fold into a blank
     // line). Chat pushes read far better with the reply's structure intact.
     const tidy = (s: string) => s.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
-    // Truncate at a line boundary near the limit: a hard slice can cut a
-    // markdown table row in half, and the dangling partial row dissolves the
-    // whole table into literal pipe text on renderers like WeChat ClawBot.
-    // Falls back to a hard slice for a single giant line with no break nearby.
-    const truncate = (s: string, n: number) => {
-      if (s.length <= n) return s
-      const newline = s.lastIndexOf('\n', n)
-      const at = newline >= Math.floor(n * 0.6) ? newline : n
-      return `${s.slice(0, at).trimEnd()}…`
-    }
-    
-    // Build the message
+
+    // The summary is channel-neutral and deliberately does NOT truncate: chat
+    // channels split a long body across several pushes (`adapters/split.ts`), and
+    // a per-adapter display cap (desktop toasts cannot split) trims what it must.
+    // Truncating here is what made every channel lose the tail of a long answer.
     const lines: string[] = []
     if (userPrompt) {
-      lines.push(`💬 ${truncate(tidy(userPrompt), 200)}`)
+      lines.push(`💬 ${tidy(userPrompt)}`)
     }
     if (reply) {
-      lines.push(`🤖 ${truncate(tidy(reply), 500)}`)
+      lines.push(`🤖 ${tidy(reply)}`)
     }
     // Tools / turn / duration / workspace stay in `details` (metadata) for
     // programmatic consumers; the human-facing message body is deliberately

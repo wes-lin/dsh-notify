@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { dirname, join } from 'node:path'
 import { NotificationAdapter } from './base.js'
 import { formatWeComMarkdown } from './wecom.js'
+import { splitMessage } from './split.js'
 import { NotifyEvent, WeComAiBotNotifyConfig } from '../types.js'
 import { MenuMessage, PromptInteraction } from '../interaction.js'
 import { dshHome } from '../persist.js'
@@ -46,8 +47,13 @@ import { dshHome } from '../persist.js'
 /** Adapter lifecycle state. */
 export type WeComAiBotState = 'disabled' | 'connecting' | 'ready' | 'error'
 
-/** WeCom markdown bodies cap well below this; keep pushes comfortably small. */
+/**
+ * WeCom markdown bodies cap well below this. A longer body is SPLIT across
+ * several pushes rather than truncated (see `split.ts`).
+ */
 const MAX_MARKDOWN_LENGTH = 4000
+/** How many follow-up pushes one notification may become before the tail is cut. */
+const MAX_MARKDOWN_PARTS = 10
 /** Card quote text (full notification body) cap — well under protocol limits. */
 const MAX_QUOTE_LENGTH = 1000
 /** button_interaction cards allow at most 6 buttons. */
@@ -215,12 +221,15 @@ export class WeComAiBotAdapter implements NotificationAdapter {
       throw new Error('没有可推送的会话：请先在企业微信里给智能机器人发一条消息，或在配置中填写 toChatIds')
     }
 
-    const content = truncateAtLine(formatWeComMarkdown(event), MAX_MARKDOWN_LENGTH)
+    // Split rather than truncate: the tail of a long answer must reach the chat.
+    const parts = this.splitMarkdown(formatWeComMarkdown(event))
     const failures: string[] = []
     for (const chatId of targets) {
       try {
-        await this.client.sendMessage(chatId, { msgtype: 'markdown', markdown: { content } })
-        this.ctx.logger.info('[notify] WeCom AiBot notification sent to %s', chatId)
+        for (const content of parts) {
+          await this.client.sendMessage(chatId, { msgtype: 'markdown', markdown: { content } })
+        }
+        this.ctx.logger.info('[notify] WeCom AiBot notification sent to %s (%d part(s))', chatId, parts.length)
       } catch (error) {
         failures.push(`${chatId}: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -328,14 +337,31 @@ export class WeComAiBotAdapter implements NotificationAdapter {
    */
   async pushText(text: string): Promise<void> {
     if (!this.enabled || this.state !== 'ready' || !this.client) return
-    const content = truncateAtLine(text, MAX_MARKDOWN_LENGTH)
+    const parts = this.splitMarkdown(text)
     for (const chatId of this.resolveTargets()) {
       try {
-        await this.client.sendMessage(chatId, { msgtype: 'markdown', markdown: { content } })
+        for (const content of parts) {
+          await this.client.sendMessage(chatId, { msgtype: 'markdown', markdown: { content } })
+        }
       } catch (error) {
         this.ctx.logger.warn('[notify] WeCom AiBot pushText to %s failed:', chatId, error)
       }
     }
+  }
+
+  /**
+   * Split one markdown body into the pushes that carry it.
+   *
+   * Single-part messages are returned verbatim. Multi-part messages get a
+   * `（2/3）` header so the reader knows a continuation follows.
+   *
+   * @param text - the formatted markdown body.
+   * @returns one or more markdown bodies, in order.
+   */
+  private splitMarkdown(text: string): string[] {
+    const parts = splitMessage(text, { max: MAX_MARKDOWN_LENGTH, maxParts: MAX_MARKDOWN_PARTS })
+    if (parts.length === 1) return parts
+    return parts.map((part, index) => `（${index + 1}/${parts.length}）\n${part}`)
   }
 
   /**

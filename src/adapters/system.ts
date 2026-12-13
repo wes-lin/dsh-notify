@@ -31,6 +31,12 @@ const WINDOWS_TOAST_AUMID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowe
 const LINUX_DEFAULT_SOUND_FILE = '/usr/share/sounds/freedesktop/stereo/complete.oga'
 
 /**
+ * Characters one desktop toast can usefully show before the OS clips it. A
+ * toast cannot be split, so the body is clamped here (chat channels split).
+ */
+const SYSTEM_BODY_LIMIT = 500
+
+/**
  * System notification adapter — native desktop notifications per platform:
  *
  * - macOS:  osascript `display notification` + afplay for sound
@@ -71,19 +77,40 @@ export class SystemNotificationAdapter implements NotificationAdapter {
     if (!this.enabled) {
       return
     }
+    // A desktop toast cannot be split: the OS renders exactly one banner, so a
+    // long body is trimmed here rather than flooding the user with N popups.
+    // Chat channels split instead (see `adapters/split.ts`).
+    const shown = this.clampBody(event)
     try {
       if (this.platform === 'darwin') {
-        await this.sendMacOS(event)
+        await this.sendMacOS(shown)
       } else if (this.platform === 'win32') {
-        await this.sendWindows(event)
+        await this.sendWindows(shown)
       } else {
-        await this.sendLinux(event)
+        await this.sendLinux(shown)
       }
       this.ctx.logger.info('[notify] System notification sent (%s): %s', this.platform, event.title)
     } catch (error) {
       this.ctx.logger.error('[notify] Failed to send system notification:', error)
       throw error
     }
+  }
+
+  /**
+   * Trim the body to what one toast can usefully show.
+   *
+   * macOS truncates a notification's body visually after a few lines, Windows
+   * wraps a few more; either way the surplus is invisible, and a several-KB
+   * body only slows the AppleScript/PowerShell invocation down. Keep the head
+   * and say the body was trimmed — it is still complete in the session.
+   *
+   * @param event - the notification as produced by the service.
+   * @returns the same event with a display-sized body.
+   */
+  private clampBody(event: NotifyEvent): NotifyEvent {
+    if (event.message.length <= SYSTEM_BODY_LIMIT) return event
+    const cut = event.message.slice(0, SYSTEM_BODY_LIMIT).trimEnd()
+    return { ...event, message: `${cut}…` }
   }
 
   // ── macOS ──────────────────────────────────────────────────────────────

@@ -217,6 +217,28 @@ async function main() {
   }
   mdAdapter.dispose()
 
+  console.log('✓ Test 6c: over-long body splits instead of hitting the 4096 cap')
+  const longAdapter = new TelegramNotificationAdapter(makeCtx(), {
+    enabled: true, botToken: 't', chatId: '1', interactive: false, parseMode: 'text',
+  }, { apiBase })
+  await longAdapter.send({
+    type: 'conversationCompleted',
+    title: '长文',
+    message: Array.from({ length: 400 }, (_, i) => `第 ${i} 行：这一段内容足够长，用来验证超长消息会被拆成多条推送而不是被 Telegram 拒收。`).join('\n'),
+  })
+  const splitParts = calls
+    .filter((c) => c.method === 'sendMessage' && c.payload.text.includes('第 '))
+    .map((c) => c.payload.text)
+  if (splitParts.length < 2) throw new Error(`expected a split push, got ${splitParts.length}`)
+  for (const part of splitParts) {
+    // Telegram rejects text over 4096; the splitter targets 4000, and the
+    // `(n/m)` header plus one wrapping line is the only allowed slack.
+    if (part.length > 4096) throw new Error(`part exceeds Telegram's hard cap: ${part.length}`)
+  }
+  if (!splitParts[0].startsWith('（1/')) throw new Error('first part unnumbered')
+  if (!splitParts[1].startsWith('（2/')) throw new Error('second part unnumbered')
+  longAdapter.dispose()
+
   console.log('✓ Test 7: interactive:false disables polling')
   adapter.dispose() // stop the first adapter so getUpdates counts isolate Test 5
   await sleep(150)

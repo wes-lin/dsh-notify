@@ -247,7 +247,7 @@ titlePrefix: ''
 
 ### Notification content example
 
-The body is a slim user-prompt + assistant-reply pair (paragraph structure preserved, reply capped at 500 characters, thinking/reasoning never included):
+The body is a slim user-prompt + assistant-reply pair (paragraph structure preserved, thinking/reasoning never included). **The reply is never truncated**: a body longer than a channel's single-message cap is split into several pushes (see "Long messages are split" below):
 
 ```
 💬 帮我读一下当前目录，看看项目结构
@@ -269,6 +269,25 @@ A TODO progress push is a status-icon checklist plus a completion count (lists b
 ```
 
 Structured data (tools used, turn count, duration, conversation title, workspace) stays in `metadata` for programmatic channels such as webhooks.
+
+### Long messages are split
+
+Chat channels cap a single message. A longer body is **split into several pushes**, never truncated:
+
+| Channel | Per-message cap | Over the cap |
+|---|---|---|
+| WeChat ClawBot | 2000 chars | Split, numbered `（1/3）`, `（2/3）`, … |
+| WeCom AI Bot | 4000 chars | Split, same numbering |
+| Telegram | 4000 chars (Bot API hard cap 4096) | Split, same numbering |
+| Desktop notification | 500 chars | **Truncated** (one OS toast cannot be split) |
+| Webhook | none | Full body |
+
+Two rules keep the rendering intact:
+
+- **Table rows are never cut.** Splits land on line boundaries, and a continuation part **replays the table header and separator**, so the table still renders.
+- **Code fences are never left open.** A split inside a fence closes it at the end of the part and reopens it on the next.
+
+One notification splits into at most 10 parts; beyond that (roughly 20k characters) the last part says the rest was truncated — the full text is always available in the session.
 
 ## 💻 Programmatic Usage
 
@@ -357,7 +376,7 @@ Notes:
 - **Context tokens are ephemeral**: iLink `context_token`s are not guaranteed to survive restarts or long gaps. On failure (`ret=-2`) the adapter evicts the dead token and logs a hint — **if pushes stop after a DSH restart, just message the bot once to recover**
 - When the login session expires (`ret=-14`) the adapter automatically returns to the QR login flow and the settings page shows a fresh QR code; the "重新登录" button resets manually
 - By default pushes go to every user who messaged the bot; `toUserIds` restricts targets
-- Messages are plain text (iLink text items), auto-truncated to 2000 characters
+- Messages are plain text (iLink text items); a body over 2000 characters is **split into several pushes** instead of truncated (see "Long messages are split" below)
 
 ### Two-way interaction (`channels.wechat.interactive`, on by default)
 

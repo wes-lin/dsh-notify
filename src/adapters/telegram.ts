@@ -1,6 +1,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import axios, { AxiosInstance } from 'axios'
 import { NotificationAdapter, extraMetadataEntries } from './base.js'
+import { splitMessage } from './split.js'
 import { NotifyEvent, TelegramNotifyConfig } from '../types.js'
 import { PromptInteraction, MenuMessage } from '../interaction.js'
 
@@ -24,6 +25,15 @@ const CB_COMMAND = 'notify:c:'
 
 /** getUpdates long-poll hold time (server-side seconds). */
 const POLL_TIMEOUT_S = 25
+
+/**
+ * Bot API `sendMessage` caps `text` at 4096 characters after entity parsing.
+ * A longer body is SPLIT across several pushes rather than rejected (Telegram
+ * answers 400 for an over-long message) or truncated (see `split.ts`).
+ */
+const MAX_TEXT_LENGTH = 4000
+/** How many follow-up pushes one notification may become before the tail is cut. */
+const MAX_TEXT_PARTS = 10
 
 /**
  * Telegram bot adapter — Bot API `sendMessage` push plus, when `interactive`
@@ -128,10 +138,27 @@ export class TelegramNotificationAdapter implements NotificationAdapter {
   /** Best-effort plain-text push (interaction receipts); never throws. */
   async pushText(text: string): Promise<void> {
     try {
-      await this.api('sendMessage', { chat_id: this.config.chatId, text })
+      for (const part of this.splitText(text)) {
+        await this.api('sendMessage', { chat_id: this.config.chatId, text: part })
+      }
     } catch (error) {
       this.ctx.logger.warn('[notify] Telegram pushText failed:', error)
     }
+  }
+
+  /**
+   * Split one formatted body into the pushes that carry it.
+   *
+   * Single-part messages are returned verbatim. Multi-part messages get a
+   * `（2/3）` header so the reader knows a continuation follows.
+   *
+   * @param text - the formatted message body.
+   * @returns one or more bodies, in order.
+   */
+  private splitText(text: string): string[] {
+    const parts = splitMessage(text, { max: MAX_TEXT_LENGTH, maxParts: MAX_TEXT_PARTS })
+    if (parts.length === 1) return parts
+    return parts.map((part, index) => `（${index + 1}/${parts.length}）\n${part}`)
   }
 
   /**
@@ -328,26 +355,31 @@ export class TelegramNotificationAdapter implements NotificationAdapter {
         ? this.formatPlainText(event)
         : this.formatRichText(event, parseMode)
       
-      const payload: Record<string, any> = {
-        chat_id: this.config.chatId,
-        text,
+      // Split so an over-long body arrives complete instead of being rejected
+      // by the 4096-character cap or losing its tail.
+      const parts = this.splitText(text)
+      for (const part of parts) {
+        const payload: Record<string, any> = {
+          chat_id: this.config.chatId,
+          text: part,
+        }
+        
+        if (parseMode !== 'text') {
+          payload.parse_mode = parseMode
+        }
+        
+        if (this.config.disableNotification) {
+          payload.disable_notification = true
+        }
+        
+        const response = await this.client.post('/sendMessage', payload)
+        
+        if (!response.data?.ok) {
+          throw new Error(`Telegram API error: ${response.data?.description || 'unknown'}`)
+        }
       }
       
-      if (parseMode !== 'text') {
-        payload.parse_mode = parseMode
-      }
-      
-      if (this.config.disableNotification) {
-        payload.disable_notification = true
-      }
-      
-      const response = await this.client.post('/sendMessage', payload)
-      
-      if (!response.data?.ok) {
-        throw new Error(`Telegram API error: ${response.data?.description || 'unknown'}`)
-      }
-      
-      this.ctx.logger.info('[notify] Telegram notification sent to chat %s', this.config.chatId)
+      this.ctx.logger.info('[notify] Telegram notification sent to chat %s (%d part(s))', this.config.chatId, parts.length)
     } catch (error) {
       this.ctx.logger.error('[notify] Failed to send Telegram notification:', error)
       throw error

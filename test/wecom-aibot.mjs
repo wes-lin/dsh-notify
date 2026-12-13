@@ -138,6 +138,28 @@ async function main() {
   assert(notice.body.markdown.content.includes('## ✅ 对话完成'), 'markdown carries the title')
   assert(notice.body.markdown.content.includes('💬 你好'), 'markdown carries the body')
 
+  // Test 5b: an over-long body is SPLIT across several markdown pushes rather
+  // than truncated, and every part stays under the channel cap.
+  console.log('✓ Test 5b: over-long notification splits across pushes')
+  client.sent.length = 0
+  const manyRows = Array.from({ length: 120 }, (_, i) => `- 第 ${i} 条：这是一段足够长的说明文字，用来把正文撑过四千字符的上限。`)
+  await bot.send({
+    type: 'conversationCompleted',
+    title: '✅ 对话完成',
+    message: ['详细结果如下：', '', ...manyRows].join('\n'),
+  })
+  const parts = client.sent.filter((m) => m.chatid === 'zhangsan').map((m) => m.body.markdown.content)
+  assert(parts.length > 1, `expected a multi-part push, got ${parts.length}`)
+  assert(parts.every((p) => p.length <= 4100), 'every part respects the size cap')
+  assert(parts[0].startsWith('（1/'), 'first part is numbered')
+  assert(parts[1].startsWith('（2/'), 'second part is numbered')
+  // Nothing was dropped: every source line appears in exactly one part.
+  for (const row of manyRows) {
+    const hits = parts.filter((p) => p.includes(row)).length
+    assert(hits === 1, hits === 0 ? `row lost: ${row.slice(0, 20)}` : `row duplicated: ${row.slice(0, 20)}`)
+    if (hits !== 1) break
+  }
+
   // Test 5b: a server take-over (disconnected_event) rebuilds the connection.
   // The SDK treats the kick as a manual close and never reconnects by itself.
   console.log('✓ Test 5b: take-over reconnect')
